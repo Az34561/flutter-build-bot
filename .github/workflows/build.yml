@@ -1,0 +1,134 @@
+name: Flutter Build
+run-name: build-${{ inputs.job_id }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: ID job dari bot Telegram
+        required: true
+        type: string
+      mode:
+        description: Mode build
+        required: true
+        type: choice
+        default: release
+        options:
+          - release
+          - debug
+      flutter_version:
+        description: Versi Flutter (kosong = stable terbaru)
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      JOB_ID: ${{ inputs.job_id }}
+      BUILD_MODE: ${{ inputs.mode }}
+      GH_TOKEN: ${{ github.token }}
+
+    steps:
+      - name: Unduh source
+        run: |
+          gh release download "job-${JOB_ID}" \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern source.zip \
+            --dir "$RUNNER_TEMP"
+
+      - name: Ekstrak project
+        run: |
+          mkdir -p "$RUNNER_TEMP/project"
+          unzip -q "$RUNNER_TEMP/source.zip" -d "$RUNNER_TEMP/project"
+
+          PUBSPEC=$(find "$RUNNER_TEMP/project" -name pubspec.yaml \
+            -not -path '*/__MACOSX/*' \
+            -not -path '*/.*/*' \
+            -not -path '*/build/*' \
+            -not -path '*/ios/*' \
+            -not -path '*/android/*' \
+            | awk '{ print length($0) " " $0 }' | sort -n | head -n1 | cut -d' ' -f2-)
+
+          if [ -z "$PUBSPEC" ]; then
+            echo "::error::pubspec.yaml tidak ditemukan di dalam zip"
+            exit 1
+          fi
+
+          echo "PROJECT_DIR=$(dirname "$PUBSPEC")" >> "$GITHUB_ENV"
+          echo "Project ditemukan di: $(dirname "$PUBSPEC")"
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ inputs.flutter_version }}
+          cache: true
+
+      - name: Install dependencies
+        run: |
+          cd "$PROJECT_DIR"
+          flutter --version
+          if [ ! -d android ]; then
+            echo "Folder android tidak ada, membuat platform android"
+            flutter create . --platforms=android
+          fi
+          flutter pub get
+
+      - name: Build APK
+        run: |
+          cd "$PROJECT_DIR"
+          flutter build apk --"${BUILD_MODE}"
+
+      - name: Kemas hasil
+        run: |
+          cd "$PROJECT_DIR"
+          APK_SRC="build/app/outputs/flutter-apk/app-${BUILD_MODE}.apk"
+          if [ ! -f "$APK_SRC" ]; then
+            echo "::error::APK tidak ditemukan di $APK_SRC"
+            exit 1
+          fi
+
+          APP_NAME=$(grep -m1 '^name:' pubspec.yaml | sed -E 's/^name:[[:space:]]*//' | tr -d "\"'\r ")
+          VERSION=$(grep -m1 '^version:' pubspec.yaml | sed -E 's/^version:[[:space:]]*//' | tr -d "\"'\r ")
+          APP_NAME=${APP_NAME:-app}
+          VERSION=${VERSION:-0.0.0}
+
+          FLUTTER_JSON=$(flutter --version --machine)
+          FLUTTER_VER=$(echo "$FLUTTER_JSON" | jq -r '.frameworkVersion')
+          DART_VER=$(echo "$FLUTTER_JSON" | jq -r '.dartSdkVersion' | cut -d' ' -f1)
+
+          OUT="$RUNNER_TEMP/out"
+          mkdir -p "$OUT"
+          APK_NAME="${APP_NAME}-$(echo "$VERSION" | tr '+' '-')-${BUILD_MODE}.apk"
+          cp "$APK_SRC" "$OUT/$APK_NAME"
+          SHA=$(sha256sum "$OUT/$APK_NAME" | cut -d' ' -f1)
+
+          jq -n \
+            --arg name "$APP_NAME" \
+            --arg version "$VERSION" \
+            --arg mode "$BUILD_MODE" \
+            --arg flutter "$FLUTTER_VER" \
+            --arg dart "$DART_VER" \
+            --arg sha "$SHA" \
+            --arg apk "$APK_NAME" \
+            '{name:$name, version:$version, mode:$mode, flutter:$flutter, dart:$dart, sha256:$sha, apk:$apk}' \
+            > "$OUT/meta.json"
+
+          gh release upload "job-${JOB_ID}" "$OUT/$APK_NAME" "$OUT/meta.json" \
+            --repo "$GITHUB_REPOSITORY" --clobber
