@@ -9,13 +9,15 @@ on:
         required: true
         type: string
       mode:
-        description: Mode build
+        description: Mode build (release/debug = APK, aab = App Bundle, exe = Windows)
         required: true
         type: choice
         default: release
         options:
           - release
           - debug
+          - aab
+          - exe
       flutter_version:
         description: Versi Flutter (kosong = stable terbaru)
         required: false
@@ -27,8 +29,9 @@ permissions:
 
 jobs:
   build:
-    name: Build APK
-    runs-on: ubuntu-latest
+    name: Build ${{ inputs.mode }}
+    # EXE butuh Windows (Visual Studio + C++), sisanya cukup Linux
+    runs-on: ${{ inputs.mode == 'exe' && 'windows-latest' || 'ubuntu-latest' }}
     timeout-minutes: 60
     defaults:
       run:
@@ -41,39 +44,74 @@ jobs:
     steps:
       - name: Unduh source
         run: |
+          mkdir -p work
           gh release download "job-${JOB_ID}" \
             --repo "$GITHUB_REPOSITORY" \
             --pattern source.zip \
-            --dir "$RUNNER_TEMP"
+            --dir work
 
       - name: Ekstrak project
         run: |
-          mkdir -p "$RUNNER_TEMP/project"
-          unzip -q "$RUNNER_TEMP/source.zip" -d "$RUNNER_TEMP/project"
+          mkdir -p work/project
+          if command -v unzip >/dev/null 2>&1; then
+            # exit code 1 = hanya peringatan (mis. zip dari Windows), tetap lanjut
+            unzip -q work/source.zip -d work/project || [ $? -eq 1 ]
+          else
+            7z x -y -owork/project work/source.zip > /dev/null
+          fi
 
-          PUBSPEC=$(find "$RUNNER_TEMP/project" -name pubspec.yaml \
-            -not -path '*/__MACOSX/*' \
-            -not -path '*/.*/*' \
-            -not -path '*/build/*' \
-            -not -path '*/ios/*' \
-            -not -path '*/android/*' \
-            | awk '{ print length($0) " " $0 }' | sort -n | head -n1 | cut -d' ' -f2-)
+          # Cari project terdekat dari root zip (zip boleh berisi 1 folder induk).
+          # pubspec.yaml = project Flutter, CMakeLists.txt = project C++ (CMake).
+          RESULT=$(node - work/project <<'EOF'
+          const fs = require('fs');
+          const path = require('path');
+          const skip = new Set(['__MACOSX', 'build', 'android', 'ios', 'linux', 'macos', 'web', 'windows', 'node_modules']);
+          let level = [process.argv[2]];
+          while (level.length) {
+            const next = [];
+            for (const dir of level) {
+              const entries = fs.readdirSync(dir, { withFileTypes: true });
+              const has = (n) => entries.some((e) => e.isFile() && e.name === n);
+              const kind = has('pubspec.yaml') ? 'flutter' : has('CMakeLists.txt') ? 'cmake' : null;
+              if (kind) {
+                console.log(`${kind}|${dir.split(path.sep).join('/')}`);
+                process.exit(0);
+              }
+              for (const e of entries) {
+                if (e.isDirectory() && !e.name.startsWith('.') && !skip.has(e.name)) {
+                  next.push(path.join(dir, e.name));
+                }
+              }
+            }
+            level = next;
+          }
+          console.error('::error::Tidak ada pubspec.yaml (Flutter) atau CMakeLists.txt (C++) di dalam zip');
+          process.exit(1);
+          EOF
+          )
 
-          if [ -z "$PUBSPEC" ]; then
-            echo "::error::pubspec.yaml tidak ditemukan di dalam zip"
+          PROJECT_KIND=${RESULT%%|*}
+          PROJECT_DIR=${RESULT#*|}
+
+          if [ "$BUILD_MODE" != "exe" ] && [ "$PROJECT_KIND" != "flutter" ]; then
+            echo "::error::Mode $BUILD_MODE butuh project Flutter (pubspec.yaml). Project C++/CMake hanya didukung lewat Build EXE."
             exit 1
           fi
 
-          echo "PROJECT_DIR=$(dirname "$PUBSPEC")" >> "$GITHUB_ENV"
-          echo "Project ditemukan di: $(dirname "$PUBSPEC")"
+          echo "PROJECT_KIND=$PROJECT_KIND" >> "$GITHUB_ENV"
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "Jenis project: $PROJECT_KIND"
+          echo "Lokasi: $PROJECT_DIR"
 
       - name: Setup Java
-        uses: actions/setup-java@v5
+        if: inputs.mode != 'exe'
+        uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "21"
+          java-version: "17"
 
       - name: Setup Flutter
+        if: env.PROJECT_KIND == 'flutter'
         uses: subosito/flutter-action@v2
         with:
           channel: stable
@@ -81,54 +119,138 @@ jobs:
           cache: true
 
       - name: Install dependencies
+        if: env.PROJECT_KIND == 'flutter'
         run: |
           cd "$PROJECT_DIR"
           flutter --version
-          if [ ! -d android ]; then
-            echo "Folder android tidak ada, membuat platform android"
-            flutter create . --platforms=android
+
+          if [ "$BUILD_MODE" = "exe" ]; then PLATFORM=windows; else PLATFORM=android; fi
+          if [ ! -d "$PLATFORM" ]; then
+            echo "Folder $PLATFORM tidak ada, membuat platform $PLATFORM"
+            flutter create . --platforms="$PLATFORM"
           fi
           flutter pub get
 
-      - name: Build APK
+      - name: Build
+        if: env.PROJECT_KIND == 'flutter'
         run: |
           cd "$PROJECT_DIR"
-          flutter build apk --"${BUILD_MODE}"
+          case "$BUILD_MODE" in
+            release) flutter build apk --release ;;
+            debug)   flutter build apk --debug ;;
+            aab)     flutter build appbundle --release ;;
+            exe)     flutter build windows --release ;;
+            *) echo "::error::Mode tidak dikenal: $BUILD_MODE"; exit 1 ;;
+          esac
+
+      - name: Build C++ (CMake)
+        if: env.PROJECT_KIND == 'cmake'
+        run: |
+          cmake --version
+          # Tanpa -G: CMake memilih Visual Studio terbaru yang ada di runner
+          cmake -S "$PROJECT_DIR" -B "$PROJECT_DIR/build" -A x64
+          cmake --build "$PROJECT_DIR/build" --config Release --parallel
 
       - name: Kemas hasil
         run: |
-          cd "$PROJECT_DIR"
-          APK_SRC="build/app/outputs/flutter-apk/app-${BUILD_MODE}.apk"
-          if [ ! -f "$APK_SRC" ]; then
-            echo "::error::APK tidak ditemukan di $APK_SRC"
-            exit 1
-          fi
+          node - <<'EOF'
+          const fs = require('fs');
+          const path = require('path');
+          const crypto = require('crypto');
+          const { execSync } = require('child_process');
 
-          APP_NAME=$(grep -m1 '^name:' pubspec.yaml | sed -E 's/^name:[[:space:]]*//' | tr -d "\"'\r ")
-          VERSION=$(grep -m1 '^version:' pubspec.yaml | sed -E 's/^version:[[:space:]]*//' | tr -d "\"'\r ")
-          APP_NAME=${APP_NAME:-app}
-          VERSION=${VERSION:-0.0.0}
+          const e = process.env;
+          const dir = e.PROJECT_DIR;
+          const mode = e.BUILD_MODE;
+          const kind = e.PROJECT_KIND;
+          const fail = (msg) => { console.error(`::error::${msg}`); process.exit(1); };
+          const read = (f) => { try { return fs.readFileSync(path.join(dir, f), 'utf8'); } catch { return ''; } };
+          const pick = (text, re) => ((text.match(re) || [])[1] || '').split('#')[0].replace(/["'\s]/g, '');
 
-          FLUTTER_JSON=$(flutter --version --machine)
-          FLUTTER_VER=$(echo "$FLUTTER_JSON" | jq -r '.frameworkVersion')
-          DART_VER=$(echo "$FLUTTER_JSON" | jq -r '.dartSdkVersion' | cut -d' ' -f1)
+          let name, version, ext, label, extra = {};
+          let collect; // fungsi yang menaruh hasil ke out/ (atau stage/ untuk zip)
 
-          OUT="$RUNNER_TEMP/out"
-          mkdir -p "$OUT"
-          APK_NAME="${APP_NAME}-$(echo "$VERSION" | tr '+' '-')-${BUILD_MODE}.apk"
-          cp "$APK_SRC" "$OUT/$APK_NAME"
-          SHA=$(sha256sum "$OUT/$APK_NAME" | cut -d' ' -f1)
+          fs.mkdirSync('out', { recursive: true });
 
-          jq -n \
-            --arg name "$APP_NAME" \
-            --arg version "$VERSION" \
-            --arg mode "$BUILD_MODE" \
-            --arg flutter "$FLUTTER_VER" \
-            --arg dart "$DART_VER" \
-            --arg sha "$SHA" \
-            --arg apk "$APK_NAME" \
-            '{name:$name, version:$version, mode:$mode, flutter:$flutter, dart:$dart, sha256:$sha, apk:$apk}' \
-            > "$OUT/meta.json"
+          if (kind === 'flutter') {
+            const ps = read('pubspec.yaml');
+            name = pick(ps, /^name:\s*(.+)$/m) || 'app';
+            version = pick(ps, /^version:\s*(.+)$/m) || '0.0.0';
+            const raw = execSync('flutter --version --machine', { cwd: dir, encoding: 'utf8' });
+            const info = JSON.parse(raw.slice(raw.indexOf('{')));
+            extra = { flutter: info.frameworkVersion, dart: String(info.dartSdkVersion ?? '').split(' ')[0] };
 
-          gh release upload "job-${JOB_ID}" "$OUT/$APK_NAME" "$OUT/meta.json" \
+            if (mode === 'exe') {
+              ext = 'zip'; label = 'windows';
+              const src = path.join(dir, 'build/windows/x64/runner/Release');
+              if (!fs.existsSync(src)) fail(`Hasil build tidak ditemukan di ${src}`);
+              collect = (stage) => fs.cpSync(src, stage, { recursive: true });
+            } else {
+              ext = mode === 'aab' ? 'aab' : 'apk';
+              label = mode === 'aab' ? 'release' : mode;
+              const src = mode === 'aab'
+                ? path.join(dir, 'build/app/outputs/bundle/release/app-release.aab')
+                : path.join(dir, `build/app/outputs/flutter-apk/app-${mode}.apk`);
+              if (!fs.existsSync(src)) fail(`Hasil build tidak ditemukan di ${src}`);
+              collect = (dest) => fs.copyFileSync(src, dest);
+            }
+          } else {
+            // Project C++ (CMake): kumpulkan semua .exe dan .dll hasil build
+            const cm = read('CMakeLists.txt');
+            const m = cm.match(/project\s*\(\s*([A-Za-z0-9_.+-]+)(?:[^)]*?\bVERSION\s+([0-9][0-9.]*))?/i);
+            name = (m && m[1]) || path.basename(dir);
+            version = (m && m[2]) || '0.0.0';
+            ext = 'zip'; label = 'windows';
+
+            const build = path.join(dir, 'build');
+            const root = fs.existsSync(path.join(build, 'bin')) ? path.join(build, 'bin') : build;
+            const found = [];
+            (function walk(d) {
+              for (const ent of fs.readdirSync(d, { withFileTypes: true })) {
+                const p = path.join(d, ent.name);
+                if (ent.isDirectory()) { if (ent.name !== 'CMakeFiles' && ent.name !== '_deps') walk(p); }
+                else if (/\.(exe|dll)$/i.test(ent.name)) found.push(p);
+              }
+            })(root);
+            if (!found.length) fail('Tidak ada file .exe hasil build C++');
+
+            let compiler = '';
+            try {
+              const cmf = path.join(build, 'CMakeFiles');
+              for (const d of fs.readdirSync(cmf)) {
+                const f = path.join(cmf, d, 'CMakeCXXCompiler.cmake');
+                if (fs.existsSync(f)) {
+                  const v = fs.readFileSync(f, 'utf8').match(/CMAKE_CXX_COMPILER_VERSION "([^"]+)"/);
+                  if (v) { compiler = `MSVC ${v[1].split('.').slice(0, 2).join('.')}`; break; }
+                }
+              }
+            } catch { /* abaikan */ }
+            let cmakeVer = '';
+            try { cmakeVer = execSync('cmake --version', { encoding: 'utf8' }).match(/(\d+\.\d+\.\d+)/)[1]; } catch { /* abaikan */ }
+            extra = { cmake: cmakeVer, compiler, files: found.map((f) => path.basename(f)) };
+
+            collect = (stage) => { for (const f of found) fs.copyFileSync(f, path.join(stage, path.basename(f))); };
+          }
+
+          const file = `${name}-${version.replace(/\+/g, '-')}-${label}.${ext}`;
+          const outPath = path.join('out', file);
+
+          if (ext === 'zip') {
+            const stage = path.join('stage', name);
+            fs.mkdirSync(stage, { recursive: true });
+            collect(stage);
+            execSync(`7z a -tzip "${path.resolve(outPath)}" "${name}"`, { cwd: 'stage', stdio: 'ignore' });
+          } else {
+            collect(outPath);
+          }
+
+          const sha256 = crypto.createHash('sha256').update(fs.readFileSync(outPath)).digest('hex');
+          fs.writeFileSync('out/meta.json', JSON.stringify({
+            name, version, mode, kind: ext, project: kind, sha256, file, ...extra,
+          }));
+          console.log(`Hasil: ${file}`);
+          EOF
+
+          FILE_NAME=$(node -p "require('./out/meta.json').file")
+          gh release upload "job-${JOB_ID}" "out/$FILE_NAME" out/meta.json \
             --repo "$GITHUB_REPOSITORY" --clobber
