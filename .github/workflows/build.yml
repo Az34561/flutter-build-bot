@@ -9,7 +9,7 @@ on:
         required: true
         type: string
       mode:
-        description: Mode build (release/debug = APK, aab = App Bundle, exe = Windows)
+        description: Mode build (release/debug = APK Flutter, aab = App Bundle Flutter/React Native, exe = Windows, gradle = Gradle murni, rn = React Native)
         required: true
         type: choice
         default: release
@@ -18,8 +18,30 @@ on:
           - debug
           - aab
           - exe
+          - gradle
+          - rn
       flutter_version:
-        description: Versi Flutter (kosong = stable terbaru)
+        description: Versi Flutter (kosong = 3.38.x)
+        required: false
+        type: string
+        default: ""
+      gradle_task:
+        description: Task Gradle untuk mode gradle (kosong = assemble)
+        required: false
+        type: string
+        default: ""
+      rn_task:
+        description: Task Gradle untuk mode rn (kosong = assembleRelease)
+        required: false
+        type: string
+        default: ""
+      java_version:
+        description: Versi JDK (kosong = 17)
+        required: false
+        type: string
+        default: ""
+      node_version:
+        description: Versi Node.js untuk React Native (kosong = 22)
         required: false
         type: string
         default: ""
@@ -39,6 +61,8 @@ jobs:
     env:
       JOB_ID: ${{ inputs.job_id }}
       BUILD_MODE: ${{ inputs.mode }}
+      GRADLE_TASK: ${{ inputs.gradle_task }}
+      RN_TASK: ${{ inputs.rn_task }}
       GH_TOKEN: ${{ github.token }}
 
     steps:
@@ -61,10 +85,46 @@ jobs:
           fi
 
           # Cari project terdekat dari root zip (zip boleh berisi 1 folder induk).
-          # pubspec.yaml = project Flutter, CMakeLists.txt = project C++ (CMake).
+          # Jenis project yang diterima bergantung pada mode:
+          #   release/debug -> Flutter (pubspec.yaml)
+          #   aab           -> Flutter atau React Native
+          #   rn            -> React Native (package.json berisi react-native)
+          #   gradle        -> Gradle (settings.gradle(.kts) / build.gradle(.kts))
+          #   exe           -> Flutter atau C++ CMake (CMakeLists.txt)
           RESULT=$(node - work/project <<'EOF'
           const fs = require('fs');
           const path = require('path');
+          const mode = process.env.BUILD_MODE;
+
+          const isReactNative = (dir) => {
+            try {
+              const pkg = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8'));
+              return Boolean({ ...pkg.dependencies, ...pkg.devDependencies }['react-native']);
+            } catch {
+              return false;
+            }
+          };
+          const detectors = {
+            flutter: (has) => has('pubspec.yaml'),
+            cmake: (has) => has('CMakeLists.txt'),
+            gradle: (has) => ['settings.gradle', 'settings.gradle.kts', 'build.gradle', 'build.gradle.kts'].some(has),
+            rn: (has, dir) => has('package.json') && isReactNative(dir),
+          };
+          const wantByMode = {
+            gradle: ['gradle'],
+            rn: ['rn'],
+            aab: ['flutter', 'rn'],
+            exe: ['flutter', 'cmake'],
+          };
+          const hintByMode = {
+            gradle: 'settings.gradle(.kts) atau build.gradle(.kts) (project Gradle)',
+            rn: 'package.json dengan dependency react-native (project React Native)',
+            aab: 'pubspec.yaml (Flutter) atau package.json React Native',
+            exe: 'pubspec.yaml (Flutter) atau CMakeLists.txt (C++)',
+          };
+          const want = wantByMode[mode] || ['flutter'];
+          const hint = hintByMode[mode] || 'pubspec.yaml (Flutter)';
+
           const skip = new Set(['__MACOSX', 'build', 'android', 'ios', 'linux', 'macos', 'web', 'windows', 'node_modules']);
           let level = [process.argv[2]];
           while (level.length) {
@@ -72,7 +132,7 @@ jobs:
             for (const dir of level) {
               const entries = fs.readdirSync(dir, { withFileTypes: true });
               const has = (n) => entries.some((e) => e.isFile() && e.name === n);
-              const kind = has('pubspec.yaml') ? 'flutter' : has('CMakeLists.txt') ? 'cmake' : null;
+              const kind = want.find((k) => detectors[k](has, dir));
               if (kind) {
                 console.log(`${kind}|${dir.split(path.sep).join('/')}`);
                 process.exit(0);
@@ -85,18 +145,13 @@ jobs:
             }
             level = next;
           }
-          console.error('::error::Tidak ada pubspec.yaml (Flutter) atau CMakeLists.txt (C++) di dalam zip');
+          console.error(`::error::Mode ${mode} butuh ${hint} di dalam zip`);
           process.exit(1);
           EOF
           )
 
           PROJECT_KIND=${RESULT%%|*}
           PROJECT_DIR=${RESULT#*|}
-
-          if [ "$BUILD_MODE" != "exe" ] && [ "$PROJECT_KIND" != "flutter" ]; then
-            echo "::error::Mode $BUILD_MODE butuh project Flutter (pubspec.yaml). Project C++/CMake hanya didukung lewat Build EXE."
-            exit 1
-          fi
 
           echo "PROJECT_KIND=$PROJECT_KIND" >> "$GITHUB_ENV"
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
@@ -108,7 +163,17 @@ jobs:
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "17"
+          java-version: ${{ inputs.java_version || '17' }}
+
+      - name: Setup Node
+        if: env.PROJECT_KIND == 'rn'
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ inputs.node_version || '22' }}
+
+      - name: Setup Gradle
+        if: env.PROJECT_KIND == 'gradle' || env.PROJECT_KIND == 'rn'
+        uses: gradle/actions/setup-gradle@v4
 
       - name: Setup Flutter
         if: env.PROJECT_KIND == 'flutter'
@@ -131,6 +196,24 @@ jobs:
           fi
           flutter pub get
 
+      - name: Install dependencies JS
+        if: env.PROJECT_KIND == 'rn'
+        run: |
+          cd "$PROJECT_DIR"
+          node --version
+          if [ -f yarn.lock ]; then
+            corepack enable || true
+            yarn install
+          elif [ -f pnpm-lock.yaml ]; then
+            corepack enable || true
+            command -v pnpm >/dev/null 2>&1 || npm install -g pnpm
+            pnpm install
+          elif [ -f package-lock.json ]; then
+            npm ci --legacy-peer-deps || npm install --legacy-peer-deps
+          else
+            npm install --legacy-peer-deps
+          fi
+
       - name: Build
         if: env.PROJECT_KIND == 'flutter'
         run: |
@@ -143,6 +226,38 @@ jobs:
             *) echo "::error::Mode tidak dikenal: $BUILD_MODE"; exit 1 ;;
           esac
 
+      - name: Build React Native
+        if: env.PROJECT_KIND == 'rn'
+        run: |
+          cd "$PROJECT_DIR"
+          if [ ! -d android ]; then
+            if grep -q '"expo"' package.json; then
+              echo "Folder android tidak ada, menjalankan expo prebuild"
+              npx --yes expo prebuild --platform android --no-install
+            else
+              echo "::error::Folder android tidak ada di project React Native"
+              exit 1
+            fi
+          fi
+
+          if [ "$BUILD_MODE" = "aab" ]; then
+            TASK=bundleRelease
+          else
+            TASK="${RN_TASK:-assembleRelease}"
+          fi
+
+          cd android
+          if [ -f gradlew ]; then
+            chmod +x gradlew
+            GRADLE=./gradlew
+          else
+            echo "gradlew tidak ada, memakai Gradle bawaan runner"
+            GRADLE=gradle
+          fi
+          echo "Menjalankan: $GRADLE $TASK"
+          # $TASK sengaja tanpa kutip agar beberapa task dipisah spasi
+          $GRADLE --console=plain $TASK
+
       - name: Build C++ (CMake)
         if: env.PROJECT_KIND == 'cmake'
         run: |
@@ -150,6 +265,22 @@ jobs:
           # Tanpa -G: CMake memilih Visual Studio terbaru yang ada di runner
           cmake -S "$PROJECT_DIR" -B "$PROJECT_DIR/build" -A x64
           cmake --build "$PROJECT_DIR/build" --config Release --parallel
+
+      - name: Build Gradle
+        if: env.PROJECT_KIND == 'gradle'
+        run: |
+          cd "$PROJECT_DIR"
+          if [ -f gradlew ]; then
+            chmod +x gradlew
+            GRADLE=./gradlew
+          else
+            echo "gradlew tidak ada, memakai Gradle bawaan runner"
+            GRADLE=gradle
+          fi
+          TASK="${GRADLE_TASK:-assemble}"
+          echo "Menjalankan: $GRADLE $TASK"
+          # $TASK sengaja tanpa kutip agar beberapa task dipisah spasi
+          $GRADLE --console=plain $TASK
 
       - name: Kemas hasil
         run: |
@@ -165,10 +296,57 @@ jobs:
           const kind = e.PROJECT_KIND;
           const fail = (msg) => { console.error(`::error::${msg}`); process.exit(1); };
           const read = (f) => { try { return fs.readFileSync(path.join(dir, f), 'utf8'); } catch { return ''; } };
-          const pick = (text, re) => ((text.match(re) || [])[1] || '').split('#')[0].replace(/["'\s]/g, '');
+          const pick = (text, re) =>
+            ((text.match(re) || [])[1] || '').split('#')[0].split('//')[0].replace(/["'\s]/g, '');
+
+          const javaVersion = () => {
+            try { return execSync('java -version 2>&1', { encoding: 'utf8' }).match(/version "([^"]+)"/)[1]; } catch { return ''; }
+          };
+
+          // Cari .apk / .aab (dan .jar bila jars=true) hasil Gradle di bawah `root`
+          const IGNORE = new Set(['.gradle', '.git', 'node_modules', 'intermediates', 'tmp', 'generated', 'reports']);
+          const artifacts = (root, { jars }) => {
+            const found = [];
+            (function walk(d) {
+              for (const ent of fs.readdirSync(d, { withFileTypes: true })) {
+                const p = path.join(d, ent.name);
+                if (ent.isDirectory()) {
+                  if (!IGNORE.has(ent.name)) walk(p);
+                  continue;
+                }
+                const rel = p.split(path.sep).join('/');
+                const isMobile = /\/build\/outputs\/(apk|bundle)\/.+\.(apk|aab)$/i.test(rel) && !/\/androidTest\//i.test(rel);
+                const isJar = jars && /\/build\/libs\/[^/]+\.jar$/i.test(rel) && !/-(sources|javadoc)\.jar$/i.test(rel);
+                if (isMobile || isJar) found.push(p);
+              }
+            })(root);
+            return found;
+          };
+
+          // Satu file dikirim langsung, banyak file dijadikan zip
+          const fromFound = (found) => {
+            if (found.length === 1) {
+              return {
+                ext: path.extname(found[0]).slice(1).toLowerCase(),
+                collect: (dest) => fs.copyFileSync(found[0], dest),
+              };
+            }
+            return {
+              ext: 'zip',
+              collect: (stage) => {
+                const used = new Set();
+                found.forEach((f, i) => {
+                  let target = path.basename(f);
+                  if (used.has(target)) target = `${i}-${target}`;
+                  used.add(target);
+                  fs.copyFileSync(f, path.join(stage, target));
+                });
+              },
+            };
+          };
 
           let name, version, ext, label, extra = {};
-          let collect; // fungsi yang menaruh hasil ke out/ (atau stage/ untuk zip)
+          let collect; // menaruh hasil ke out/ (file tunggal) atau ke folder stage (zip)
 
           fs.mkdirSync('out', { recursive: true });
 
@@ -194,6 +372,52 @@ jobs:
               if (!fs.existsSync(src)) fail(`Hasil build tidak ditemukan di ${src}`);
               collect = (dest) => fs.copyFileSync(src, dest);
             }
+          } else if (kind === 'rn') {
+            // React Native: hasil ada di android/app/build/outputs
+            let pkg = {};
+            try { pkg = JSON.parse(read('package.json')); } catch { /* abaikan */ }
+            name = pkg.name || path.basename(dir);
+            version = pkg.version || '0.0.0';
+            const deps = { ...pkg.dependencies, ...pkg.devDependencies };
+            const androidDir = path.join(dir, 'android');
+            if (!fs.existsSync(androidDir)) fail('Folder android tidak ditemukan setelah build');
+
+            let found = artifacts(androidDir, { jars: false });
+            if (mode === 'aab') {
+              found = found.filter((f) => /\.aab$/i.test(f));
+            } else if (found.some((f) => /\.apk$/i.test(f))) {
+              found = found.filter((f) => /\.apk$/i.test(f));
+            }
+            if (!found.length) {
+              fail(mode === 'aab'
+                ? 'Tidak ada file .aab di android/app/build/outputs/bundle'
+                : 'Tidak ada file .apk di android/app/build/outputs. Cek task lewat RN_TASK (mis. assembleRelease).');
+            }
+
+            label = mode === 'aab' ? 'release' : 'rn';
+            ({ ext, collect } = fromFound(found));
+            extra = {
+              rn: String(deps['react-native'] || '').replace(/^[^\d]*/, ''),
+              node: process.versions.node,
+              java: javaVersion(),
+              task: mode === 'aab' ? 'bundleRelease' : (e.RN_TASK || 'assembleRelease'),
+              files: found.map((f) => path.basename(f)),
+            };
+          } else if (kind === 'gradle') {
+            // Project Gradle murni: ambil semua .apk, .aab, dan .jar hasil build
+            const settings = read('settings.gradle') + '\n' + read('settings.gradle.kts');
+            const build = read('build.gradle') + '\n' + read('build.gradle.kts');
+            name = pick(settings, /rootProject\.name\s*=\s*(.+)$/m) || path.basename(dir);
+            version = pick(build, /^\s*version\s*=?\s*(["'][^"']+["'])/m);
+            if (!version || version === 'unspecified') version = '0.0.0';
+            label = 'gradle';
+
+            const found = artifacts(dir, { jars: true });
+            if (!found.length) {
+              fail('Tidak ada hasil .apk, .aab, atau .jar di folder build. Coba task Gradle lain lewat GRADLE_TASK (mis. assembleDebug, bundleRelease, jar).');
+            }
+            ({ ext, collect } = fromFound(found));
+            extra = { java: javaVersion(), task: e.GRADLE_TASK || 'assemble', files: found.map((f) => path.basename(f)) };
           } else {
             // Project C++ (CMake): kumpulkan semua .exe dan .dll hasil build
             const cm = read('CMakeLists.txt');
@@ -232,7 +456,9 @@ jobs:
             collect = (stage) => { for (const f of found) fs.copyFileSync(f, path.join(stage, path.basename(f))); };
           }
 
-          const file = `${name}-${version.replace(/\+/g, '-')}-${label}.${ext}`;
+          const safe = (s) => String(s).replace(/[^\w.+-]/g, '_');
+          name = safe(name);
+          const file = `${name}-${safe(version).replace(/\+/g, '-')}-${label}.${ext}`;
           const outPath = path.join('out', file);
 
           if (ext === 'zip') {
